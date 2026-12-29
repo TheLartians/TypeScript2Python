@@ -52,11 +52,7 @@ export const tryToParseInlineType = (
       .map((v) => parseInlineType(state, v))
       .join(",")}]`;
   } else if (state.typechecker.isTupleType(type)) {
-    state.imports.add("Tuple");
-    return `Tuple[${state.typechecker
-      .getTypeArguments(type as ts.TypeReference)
-      .map((v) => parseInlineType(state, v))
-      .join(",")}]`;
+    return parseTupleType(state, type as ts.TupleTypeReference);
   } else if (type.getStringIndexType() !== undefined) {
     state.imports.add("Dict");
     return `Dict[str,${parseInlineType(state, type.getStringIndexType()!)}]`;
@@ -109,4 +105,58 @@ export const tryToParseInlineType = (
       return undefined;
     }
   }
+};
+
+const tupleLiteral = (elements: string[]) =>
+  elements.length === 0 ? "Tuple[()]" : `Tuple[${elements.join(",")}]`;
+
+const parseTupleType = (state: ParserState, type: ts.TupleTypeReference) => {
+  state.imports.add("Tuple");
+  const checker = state.typechecker;
+  const flags = type.target.elementFlags;
+  const args = checker.getTypeArguments(type);
+
+  const rendered = args.map((arg, i) => {
+    const flag = flags[i] ?? ts.ElementFlags.Required;
+    if (flag & ts.ElementFlags.Rest) {
+      // "...T[]": the type argument is the element type T.
+      state.imports.add("Unpack");
+      return `Unpack[Tuple[${parseInlineType(state, arg)}, ...]]`;
+    }
+    if (flag & ts.ElementFlags.Variadic) {
+      // "...T" where T is a tuple type parameter.
+      state.imports.add("Unpack");
+      return `Unpack[${parseInlineType(state, arg)}]`;
+    }
+    if (flag & ts.ElementFlags.Optional) {
+      // Optional elements carry "| undefined"; the union of lengths expresses that.
+      return parseInlineType(state, checker.getNonNullableType(arg));
+    }
+    return parseInlineType(state, arg);
+  });
+
+  const optionalIndexes = flags
+    .map((flag, i) => (flag & ts.ElementFlags.Optional ? i : -1))
+    .filter((i) => i >= 0);
+
+  if (optionalIndexes.length === 0) {
+    return tupleLiteral(rendered);
+  }
+
+  // "[A, B?, C?]" becomes "Union[Tuple[A], Tuple[A,B], Tuple[A,B,C]]".
+  const firstOptional = optionalIndexes[0]!;
+  const lastOptional = optionalIndexes[optionalIndexes.length - 1]!;
+  const variants: string[] = [];
+  for (let end = firstOptional; end <= lastOptional + 1; end++) {
+    variants.push(tupleLiteral(rendered.slice(0, end)));
+  }
+  // Elements after the optional ones require every optional element to be present.
+  if (lastOptional + 1 < rendered.length) {
+    variants.push(tupleLiteral(rendered));
+  }
+  if (variants.length === 1) {
+    return variants[0]!;
+  }
+  state.imports.add("Union");
+  return `Union[${variants.join(",")}]`;
 };
